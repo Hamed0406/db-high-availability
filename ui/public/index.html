@@ -1,0 +1,612 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>PostgreSQL HA Dashboard</title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+  :root {
+    --bg:        #0b0e18;
+    --surface:   #13172a;
+    --surface2:  #1a1f35;
+    --border:    #252b45;
+    --text:      #e2e8f0;
+    --muted:     #64748b;
+    --green:     #10b981;
+    --green-dim: #064e3b;
+    --blue:      #3b82f6;
+    --blue-dim:  #1e3a8a;
+    --red:       #ef4444;
+    --red-dim:   #7f1d1d;
+    --orange:    #f59e0b;
+    --purple:    #8b5cf6;
+    --radius:    10px;
+  }
+
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: 'Segoe UI', system-ui, sans-serif;
+    font-size: 14px;
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+  }
+
+  /* ── Header ── */
+  header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 14px 24px;
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+    position: sticky; top: 0; z-index: 10;
+  }
+  .logo { display: flex; align-items: center; gap: 10px; font-size: 17px; font-weight: 600; }
+  .logo svg { width: 28px; height: 28px; }
+  .health-pill {
+    display: flex; align-items: center; gap: 8px;
+    padding: 5px 14px; border-radius: 20px;
+    font-size: 13px; font-weight: 500;
+    background: var(--green-dim); color: var(--green);
+    transition: all .4s;
+  }
+  .health-pill.degraded { background: var(--red-dim); color: var(--red); }
+  .pulse {
+    width: 8px; height: 8px; border-radius: 50%;
+    background: currentColor;
+    animation: pulse 2s infinite;
+  }
+  @keyframes pulse {
+    0%,100% { opacity: 1; transform: scale(1); }
+    50%      { opacity: .5; transform: scale(.8); }
+  }
+
+  /* ── Layout ── */
+  .main {
+    display: grid;
+    grid-template-columns: 340px 1fr;
+    gap: 0;
+    flex: 1;
+    min-height: 0;
+  }
+  .left  { display: flex; flex-direction: column; gap: 16px; padding: 20px; border-right: 1px solid var(--border); }
+  .right { display: flex; flex-direction: column; gap: 16px; padding: 20px; min-height: 0; }
+
+  /* ── Cards ── */
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    overflow: hidden;
+  }
+  .card-header {
+    padding: 10px 14px;
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: .08em;
+    color: var(--muted);
+    border-bottom: 1px solid var(--border);
+    background: var(--surface2);
+  }
+  .card-body { padding: 14px; }
+
+  /* ── Node cards ── */
+  .node-card {
+    background: var(--surface2);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 12px 14px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 8px;
+    transition: border-color .3s, background .3s;
+  }
+  .node-card:last-child { margin-bottom: 0; }
+  .node-card.primary  { border-color: var(--green); background: #0f1f18; }
+  .node-card.replica  { border-color: #334155; }
+  .node-card.down     { border-color: var(--red); background: #1a0f0f; opacity: .75; }
+
+  .node-name { font-weight: 600; font-size: 14px; margin-bottom: 3px; }
+  .node-state { font-size: 12px; color: var(--muted); }
+
+  .role-badge {
+    font-size: 11px; font-weight: 700;
+    padding: 3px 10px; border-radius: 12px;
+    text-transform: uppercase; letter-spacing: .05em;
+  }
+  .role-badge.primary { background: var(--green-dim); color: var(--green); }
+  .role-badge.replica { background: var(--blue-dim);  color: var(--blue); }
+  .role-badge.down    { background: var(--red-dim);   color: var(--red); }
+
+  .restart-btn {
+    font-size: 11px; padding: 3px 10px; border-radius: 12px;
+    border: 1px solid var(--red); color: var(--red);
+    background: transparent; cursor: pointer;
+    transition: background .2s;
+  }
+  .restart-btn:hover { background: var(--red-dim); }
+
+  /* ── Action buttons ── */
+  .actions-grid {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .btn {
+    width: 100%;
+    padding: 11px 16px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--surface2);
+    color: var(--text);
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    transition: all .2s;
+    text-align: left;
+  }
+  .btn:hover { filter: brightness(1.15); transform: translateY(-1px); }
+  .btn:active { transform: translateY(0); }
+  .btn:disabled { opacity: .4; cursor: not-allowed; transform: none; }
+
+  .btn-icon { font-size: 16px; flex-shrink: 0; }
+  .btn-text { flex: 1; }
+  .btn-desc { font-size: 11px; color: var(--muted); display: block; margin-top: 1px; }
+
+  .btn.green  { border-color: var(--green);  color: var(--green);  background: var(--green-dim); }
+  .btn.blue   { border-color: var(--blue);   color: var(--blue);   background: var(--blue-dim); }
+  .btn.orange { border-color: var(--orange); color: var(--orange); background: #3d2005; }
+  .btn.purple { border-color: var(--purple); color: var(--purple); background: #2d1f5e; }
+  .btn.red    { border-color: var(--red);    color: var(--red);    background: var(--red-dim); }
+
+  /* ── Log ── */
+  .log-panel {
+    flex: 1;
+    overflow-y: auto;
+    font-family: 'Cascadia Code', 'Fira Code', 'JetBrains Mono', monospace;
+    font-size: 12.5px;
+    line-height: 1.6;
+    padding: 12px 14px;
+    min-height: 260px;
+    max-height: 380px;
+  }
+  .log-panel:empty::before {
+    content: 'Waiting for activity…';
+    color: var(--muted);
+  }
+  .log-entry { display: flex; gap: 10px; padding: 2px 0; }
+  .log-time  { color: var(--muted); flex-shrink: 0; }
+  .log-icon  { flex-shrink: 0; }
+  .log-msg   { color: var(--text); word-break: break-all; }
+  .log-entry.success .log-msg { color: var(--green); }
+  .log-entry.error   .log-msg { color: var(--red); }
+  .log-entry.info    .log-msg { color: var(--blue); }
+  .log-entry.warn    .log-msg { color: var(--orange); }
+  .log-entry.system  .log-msg { color: var(--purple); }
+
+  /* ── Table ── */
+  .writes-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12.5px;
+    font-family: 'Cascadia Code', 'Fira Code', monospace;
+  }
+  .writes-table th {
+    text-align: left;
+    padding: 6px 10px;
+    color: var(--muted);
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: .06em;
+    border-bottom: 1px solid var(--border);
+  }
+  .writes-table td {
+    padding: 6px 10px;
+    border-bottom: 1px solid #1a1f30;
+    color: var(--text);
+  }
+  .writes-table tr:last-child td { border-bottom: none; }
+  .writes-table tr:hover td { background: var(--surface2); }
+  .writes-table .id-cell  { color: var(--muted); }
+  .writes-table .node-cell { color: var(--blue); }
+  .writes-table .time-cell { color: var(--muted); font-size: 11px; }
+
+  .empty-state {
+    text-align: center; color: var(--muted);
+    padding: 20px; font-size: 13px;
+  }
+
+  /* ── Continuous write counter ── */
+  .write-counter {
+    font-size: 11px; color: var(--muted); padding: 6px 14px 10px;
+    display: flex; gap: 16px;
+  }
+  .write-counter span { color: var(--text); font-weight: 600; }
+
+  /* ── Scrollbar ── */
+  ::-webkit-scrollbar { width: 6px; height: 6px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: var(--border); border-radius: 3px; }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="logo">
+    <svg viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg">
+      <ellipse cx="16" cy="8" rx="11" ry="5" fill="#3b82f6" opacity=".9"/>
+      <path d="M5 8v8c0 2.76 4.92 5 11 5s11-2.24 11-5V8" stroke="#3b82f6" stroke-width="1.5" fill="none" opacity=".7"/>
+      <path d="M5 16v8c0 2.76 4.92 5 11 5s11-2.24 11-5v-8" stroke="#3b82f6" stroke-width="1.5" fill="none" opacity=".5"/>
+    </svg>
+    PostgreSQL HA Dashboard
+  </div>
+  <div class="health-pill" id="healthPill">
+    <div class="pulse"></div>
+    <span id="healthText">Connecting…</span>
+  </div>
+</header>
+
+<div class="main">
+
+  <!-- ── LEFT PANEL ── -->
+  <div class="left">
+
+    <!-- Nodes -->
+    <div class="card">
+      <div class="card-header">Cluster Nodes</div>
+      <div class="card-body" id="nodesContainer">
+        <div class="empty-state">Loading…</div>
+      </div>
+    </div>
+
+    <!-- Actions -->
+    <div class="card">
+      <div class="card-header">Actions</div>
+      <div class="card-body">
+        <div class="actions-grid">
+
+          <button class="btn green" id="btnWrite" onclick="runWrite()">
+            <span class="btn-icon">✏️</span>
+            <span class="btn-text">
+              Write Test
+              <span class="btn-desc">Insert 3 rows via primary (:5000)</span>
+            </span>
+          </button>
+
+          <button class="btn blue" id="btnReads" onclick="runReads()">
+            <span class="btn-icon">📖</span>
+            <span class="btn-text">
+              Read Scaling
+              <span class="btn-desc">6 queries round-robin across replicas (:5001)</span>
+            </span>
+          </button>
+
+          <button class="btn orange" id="btnFailover" onclick="runFailover()">
+            <span class="btn-icon">⚡</span>
+            <span class="btn-text">
+              Trigger Failover
+              <span class="btn-desc">Kill primary — watch auto-election</span>
+            </span>
+          </button>
+
+          <button class="btn purple" id="btnContinuous" onclick="toggleContinuous()">
+            <span class="btn-icon" id="contIcon">▶</span>
+            <span class="btn-text">
+              <span id="contLabel">Start Continuous Writes</span>
+              <span class="btn-desc">1 write/sec — trigger failover to see recovery</span>
+            </span>
+          </button>
+
+          <button class="btn red" id="btnRestartAll" onclick="restartAll()" style="display:none">
+            <span class="btn-icon">↺</span>
+            <span class="btn-text">
+              <span>Restart All Stopped Nodes</span>
+              <span class="btn-desc">Bring stopped nodes back as replicas</span>
+            </span>
+          </button>
+
+        </div>
+      </div>
+      <div class="write-counter" id="writeCounter" style="display:none">
+        Writes: <span id="writeOk">0</span> ok &nbsp;|&nbsp; <span id="writeFail">0</span> failed
+      </div>
+    </div>
+
+  </div>
+
+  <!-- ── RIGHT PANEL ── -->
+  <div class="right">
+
+    <!-- Activity Log -->
+    <div class="card" style="flex:1; display:flex; flex-direction:column; min-height:0;">
+      <div class="card-header" style="display:flex; justify-content:space-between; align-items:center;">
+        Activity Log
+        <button onclick="clearLog()" style="background:none;border:none;color:var(--muted);cursor:pointer;font-size:11px;">clear</button>
+      </div>
+      <div class="log-panel" id="logPanel"></div>
+    </div>
+
+    <!-- Recent Writes -->
+    <div class="card">
+      <div class="card-header" style="display:flex; justify-content:space-between; align-items:center;">
+        Recent Writes
+        <span id="writesUpdated" style="font-size:11px; color:var(--muted); text-transform:none; letter-spacing:0;"></span>
+      </div>
+      <div style="overflow-x:auto;">
+        <table class="writes-table">
+          <thead>
+            <tr><th>ID</th><th>Node (IP)</th><th>Written At</th></tr>
+          </thead>
+          <tbody id="writesBody">
+            <tr><td colspan="3" class="empty-state">No writes yet — run a Write Test first</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+  </div>
+</div>
+
+<script>
+  // ── State ─────────────────────────────────────────────────────────────────
+  let continuousRunning = false;
+  let writeOkCount = 0;
+  let writeFailCount = 0;
+  let sse = null;
+
+  // ── Log ───────────────────────────────────────────────────────────────────
+  function log(msg, type = 'info') {
+    const icons = { success:'✓', error:'✗', info:'→', warn:'⚡', system:'◉' };
+    const panel = document.getElementById('logPanel');
+    const entry = document.createElement('div');
+    entry.className = `log-entry ${type}`;
+    const now = new Date().toLocaleTimeString('en-GB', { hour12: false });
+    entry.innerHTML = `
+      <span class="log-time">${now}</span>
+      <span class="log-icon">${icons[type] || '·'}</span>
+      <span class="log-msg">${escHtml(msg)}</span>`;
+    panel.prepend(entry);
+    // keep last 80 entries
+    while (panel.children.length > 80) panel.removeChild(panel.lastChild);
+  }
+
+  function clearLog() { document.getElementById('logPanel').innerHTML = ''; }
+  function escHtml(s) { return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+
+  // ── Cluster status ────────────────────────────────────────────────────────
+  async function refreshStatus() {
+    try {
+      const nodes = await fetch('/api/status').then(r => r.json());
+      renderNodes(nodes);
+      const anyUp   = nodes.some(n => n.up);
+      const primary = nodes.find(n => n.displayRole === 'primary');
+      const pill    = document.getElementById('healthPill');
+      const txt     = document.getElementById('healthText');
+      pill.className = 'health-pill' + (primary ? '' : ' degraded');
+      txt.textContent = primary
+        ? `Healthy · Primary: ${primary.name}`
+        : anyUp ? 'Electing primary…' : 'Cluster down';
+    } catch {}
+  }
+
+  function renderNodes(nodes) {
+    const container = document.getElementById('nodesContainer');
+    container.innerHTML = '';
+    const anyDown = nodes.some(n => !n.up);
+
+    for (const n of nodes) {
+      const role      = n.displayRole || (n.up ? 'replica' : 'down');
+      const stateText = n.state || (n.up ? role : 'stopped');
+      const card = document.createElement('div');
+      card.className = `node-card ${role}`;
+      card.innerHTML = `
+        <div>
+          <div class="node-name">${escHtml(n.name)}</div>
+          <div class="node-state">${escHtml(stateText)}</div>
+        </div>
+        ${role === 'down'
+          ? `<button class="restart-btn" onclick="restartNode('${n.name}')">↺ Restart</button>`
+          : `<span class="role-badge ${role}">${role === 'primary' ? '★ Primary' : 'Replica'}</span>`
+        }`;
+      container.appendChild(card);
+    }
+
+    // Show/hide the restart-all button
+    document.getElementById('btnRestartAll').style.display = anyDown ? 'flex' : 'none';
+  }
+
+  // ── Recent writes ─────────────────────────────────────────────────────────
+  async function refreshWrites() {
+    try {
+      const { rows } = await fetch('/api/writes').then(r => r.json());
+      const tbody = document.getElementById('writesBody');
+      if (!rows || rows.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="3" class="empty-state">No writes yet — run a Write Test first</td></tr>';
+        return;
+      }
+      tbody.innerHTML = rows.map(r => `
+        <tr>
+          <td class="id-cell">#${r.id}</td>
+          <td class="node-cell">${escHtml(r.node)}</td>
+          <td class="time-cell">${new Date(r.written_at).toLocaleTimeString()}</td>
+        </tr>`).join('');
+      document.getElementById('writesUpdated').textContent =
+        'Updated ' + new Date().toLocaleTimeString();
+    } catch {}
+  }
+
+  // ── Write test ────────────────────────────────────────────────────────────
+  async function runWrite() {
+    const btn = document.getElementById('btnWrite');
+    btn.disabled = true;
+    log('Running write test (3 rows via :5000)…', 'system');
+    try {
+      const results = await fetch('/api/write', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ count: 3 }) }).then(r => r.json());
+      for (const r of results) {
+        if (r.success) log(`Write OK → node ${r.row.node}  id=${r.row.id}`, 'success');
+        else           log(`Write FAILED: ${r.error}`, 'error');
+      }
+      await refreshWrites();
+    } catch (e) { log(`Request failed: ${e.message}`, 'error'); }
+    btn.disabled = false;
+  }
+
+  // ── Read test ─────────────────────────────────────────────────────────────
+  async function runReads() {
+    const btn = document.getElementById('btnReads');
+    btn.disabled = true;
+    log('Running read scaling test (6 queries via :5001)…', 'system');
+    try {
+      const results = await fetch('/api/reads', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ count: 6 }) }).then(r => r.json());
+      for (let i = 0; i < results.length; i++) {
+        const r = results[i];
+        if (r.success) log(`Read ${i+1}/6 answered by: ${r.node}`, 'info');
+        else           log(`Read ${i+1}/6 FAILED: ${r.error}`, 'error');
+      }
+    } catch (e) { log(`Request failed: ${e.message}`, 'error'); }
+    btn.disabled = false;
+  }
+
+  // ── Failover ──────────────────────────────────────────────────────────────
+  async function runFailover() {
+    const btn = document.getElementById('btnFailover');
+    if (btn.disabled) return;
+
+    if (!confirm('Stop the current primary and trigger a Patroni election?\n\nThe button will be locked for 60 seconds to let the cluster recover.')) return;
+
+    btn.disabled = true;
+    log('Triggering failover — finding current primary…', 'warn');
+    try {
+      const resp = await fetch('/api/failover', { method:'POST' });
+      const data = await resp.json();
+      if (data.error) {
+        log(`Failover error: ${data.error}`, 'error');
+        btn.disabled = false;
+        return;
+      }
+      log(`Stopped ${data.stopped} — Patroni election running…`, 'warn');
+      log('Watch the node cards — a new ★ Primary will appear shortly', 'system');
+    } catch (e) {
+      log(`Failover request failed: ${e.message}`, 'error');
+      btn.disabled = false;
+      return;
+    }
+
+    // Lock button for 60s with countdown so user can't chain-fire failovers
+    const originalHTML = btn.innerHTML;
+    let remaining = 60;
+    const tick = () => {
+      const labelEl = btn.querySelector('.btn-text span:first-child');
+      if (labelEl) labelEl.textContent = `Cooldown — ${remaining}s`;
+      if (remaining <= 0) {
+        btn.innerHTML = originalHTML;
+        btn.disabled = false;
+      } else {
+        remaining--;
+        setTimeout(tick, 1000);
+      }
+    };
+    tick();
+  }
+
+  // ── Restart all stopped nodes ─────────────────────────────────────────────
+  async function restartAll() {
+    log('Restarting all stopped nodes…', 'system');
+    try {
+      const results = await fetch('/api/restart-all', { method:'POST' }).then(r => r.json());
+      for (const r of results) {
+        if (r.action === 'started')          log(`${r.name} → starting, will rejoin as replica`, 'success');
+        else if (r.action === 'already running') log(`${r.name} → already running`, 'info');
+        else                                  log(`${r.name} → ${r.action}`, 'error');
+      }
+    } catch (e) { log(`Request failed: ${e.message}`, 'error'); }
+  }
+
+  // ── Restart node ──────────────────────────────────────────────────────────
+  async function restartNode(name) {
+    log(`Restarting ${name} — it will rejoin as a replica…`, 'system');
+    try {
+      const data = await fetch(`/api/restart/${name}`, { method:'POST' }).then(r => r.json());
+      if (data.error) log(`Restart error: ${data.error}`, 'error');
+      else            log(`${name} started — cloning primary and joining cluster`, 'success');
+    } catch (e) { log(`Request failed: ${e.message}`, 'error'); }
+  }
+
+  // ── Continuous write ──────────────────────────────────────────────────────
+  async function toggleContinuous() {
+    if (!continuousRunning) {
+      await fetch('/api/continuous-write/start', { method:'POST' });
+      continuousRunning = true;
+      writeOkCount = 0; writeFailCount = 0;
+      document.getElementById('contIcon').textContent  = '⏹';
+      document.getElementById('contLabel').textContent = 'Stop Continuous Writes';
+      document.getElementById('writeCounter').style.display = 'flex';
+      log('Continuous write started — 1 row/sec. Trigger a failover to see recovery!', 'system');
+      startSSE();
+    } else {
+      await fetch('/api/continuous-write/stop', { method:'POST' });
+      continuousRunning = false;
+      document.getElementById('contIcon').textContent  = '▶';
+      document.getElementById('contLabel').textContent = 'Start Continuous Writes';
+      document.getElementById('writeCounter').style.display = 'none';
+      log('Continuous write stopped.', 'system');
+      stopSSE();
+    }
+  }
+
+  function startSSE() {
+    if (sse) sse.close();
+    sse = new EventSource('/api/stream');
+    sse.addEventListener('write', e => {
+      const d = JSON.parse(e.data);
+      if (d.success) {
+        writeOkCount++;
+        if (d.recovered) {
+          log(`✦ RECOVERED after ${d.gap}s gap → node ${d.row.node}  id=${d.row.id}`, 'success');
+        } else {
+          log(`Write OK → node ${d.row.node}  id=${d.row.id}`, 'success');
+        }
+        document.getElementById('writeOk').textContent = writeOkCount;
+        refreshWrites();
+      } else {
+        writeFailCount++;
+        const streakTxt = d.streak > 1 ? ` (${d.streak}s down)` : '';
+        log(`Write FAILED${streakTxt}: ${d.error}`, 'error');
+        document.getElementById('writeFail').textContent = writeFailCount;
+      }
+    });
+  }
+
+  function stopSSE() { if (sse) { sse.close(); sse = null; } }
+
+  // ── Polling ───────────────────────────────────────────────────────────────
+  async function init() {
+    // Sync continuous-write state with server (page reload case)
+    const s = await fetch('/api/continuous-write/status').then(r => r.json()).catch(() => ({ running: false }));
+    if (s.running) {
+      continuousRunning = true;
+      document.getElementById('contIcon').textContent  = '⏹';
+      document.getElementById('contLabel').textContent = 'Stop Continuous Writes';
+      document.getElementById('writeCounter').style.display = 'flex';
+      startSSE();
+    }
+    await refreshStatus();
+    await refreshWrites();
+    setInterval(refreshStatus, 3000);
+    setInterval(refreshWrites, 4000);
+  }
+
+  init();
+</script>
+</body>
+</html>

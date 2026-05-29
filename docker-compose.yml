@@ -98,3 +98,15 @@ services:
       - patroni1
       - patroni2
       - patroni3
+
+  # ─── Web dashboard ───────────────────────────────────────────────────────────
+  ui:
+    build: ./ui
+    networks:
+      - db-ha
+    ports:
+      - "3000:3000"     # dashboard → http://localhost:3000
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    depends_on:
+      - haproxy
