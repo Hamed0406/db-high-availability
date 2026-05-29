@@ -1,16 +1,12 @@
 # PostgreSQL High Availability — POC Tutorial
 
-A step-by-step proof of concept for PostgreSQL HA using **Patroni**, **etcd**, and **HAProxy** — all running locally in Docker Compose.
+A proof of concept for PostgreSQL HA using **Patroni**, **etcd**, and **HAProxy** — with a full browser-based dashboard. Everything runs in Docker Compose.
 
 ---
 
 ## Architecture
 
 ```
-                    ┌─────────────────────────────────────────┐
-                    │             HAProxy :7000 (stats)        │
-                    └─────────────────────────────────────────┘
-
   Application writes          Application reads
         │                            │
         ▼                            ▼
@@ -29,27 +25,18 @@ A step-by-step proof of concept for PostgreSQL HA using **Patroni**, **etcd**, a
                        ┌────▼────┐
                        │  etcd   │  ← leader election & cluster state
                        └─────────┘
+                            │
+                    ┌───────▼───────┐
+                    │  Web Dashboard │  :3000
+                    └───────────────┘
 ```
-
-**Components:**
 
 | Component | Role |
 |-----------|------|
-| **etcd** | Distributed store for cluster state and leader election |
-| **Patroni** | HA agent running alongside each PostgreSQL node; manages promotion/demotion |
-| **HAProxy** | Routes writes to the current primary, reads to replicas |
-
-**Ports exposed to host:**
-
-| Port | What |
-|------|------|
-| `5000` | Write endpoint → always the current primary |
-| `5001` | Read endpoint → round-robins across replicas |
-| `5432` | Direct access to patroni1 |
-| `5433` | Direct access to patroni2 |
-| `5434` | Direct access to patroni3 |
-| `8008/8009/8010` | Patroni REST API for each node |
-| `7000` | HAProxy stats dashboard |
+| **etcd** | Distributed store; holds the leader lease — if the primary stops renewing it, a replica takes over |
+| **Patroni** | HA agent on every node; manages promotion, demotion, and streaming replication |
+| **HAProxy** | Polls Patroni REST API (`GET /master`) every 1s; routes writes to the current primary, reads round-robin to replicas |
+| **Web UI** | Node.js dashboard on `:3000`; all demo scenarios run from the browser |
 
 ---
 
@@ -57,127 +44,137 @@ A step-by-step proof of concept for PostgreSQL HA using **Patroni**, **etcd**, a
 
 - Docker Engine ≥ 24
 - Docker Compose plugin (`docker compose version`)
-- `psql` client (`apt install postgresql-client` or `brew install libpq`)
+
+No `psql` needed — all interactions go through the web dashboard.
 
 ---
 
-## Step 1 — Start the cluster
+## Quick start
 
 ```bash
 docker compose up --build -d
 ```
 
-First run downloads images and builds the Patroni image (~2–3 min).
+First run builds the Patroni and UI images (~2–3 min). Then open:
 
-Watch the cluster come up:
+**http://localhost:3000** — main dashboard
 
-```bash
-docker compose logs -f patroni1 patroni2 patroni3
-```
-
-Look for `patroni1` logging `promoted self to leader` and the others logging `following a leader`.
+Wait ~30s for the cluster to elect a primary. The health pill in the top-right will change from "Connecting…" to **"Healthy · Primary: patroni1"**.
 
 ---
 
-## Step 2 — Verify the cluster
+## Dashboard walkthrough
 
-```bash
-./scripts/cluster-status.sh
-```
+### Node cards (left panel)
 
-You'll see each node's role (`master` / `replica`) and replication state. Also open the HAProxy stats dashboard at `http://localhost:7000` — the **primary** backend will show one green server, the **replicas** backend will show two.
+Three cards update every 3 seconds showing the current role of each node:
 
-Alternatively, query Patroni REST API directly:
+- **★ Primary** (green border) — the node currently accepting writes
+- **Replica** (default) — streaming from the primary
+- **Down** (red border) + `↺ Restart` button — container is stopped
 
-```bash
-# Which node is primary?
-curl -s http://localhost:8008/master   # 200 = yes
-curl -s http://localhost:8009/master   # 503 = no
-curl -s http://localhost:8009/replica  # 200 = yes
-```
+### Actions
 
----
+| Button | What it demonstrates |
+|--------|----------------------|
+| **Write Test** | Inserts 3 rows via HAProxy `:5000` — always lands on the current primary |
+| **Read Scaling** | 6 queries via HAProxy `:5001` — IPs alternate between replicas, proving round-robin |
+| **⚡ Trigger Failover** | Stops the current primary; Patroni elects a new one in ~5–10s; HAProxy re-routes automatically |
+| **▶ Continuous Writes** | 1 write/sec with live ok/failed counter; trigger a failover mid-stream to see the gap and `✦ RECOVERED` message |
+| **↺ Restart All Stopped Nodes** | Appears when any node is down; one click rejoins them as replicas |
 
-## Step 3 — Test writes (always go to primary)
+### Activity log (right panel)
 
-```bash
-./scripts/test-write.sh
-```
+Timestamped, colour-coded stream of every write, read, failover event, and recovery.
 
-This connects to `localhost:5000` (the HAProxy write endpoint) and inserts a row. Run it several times — notice the same node always answers because HAProxy uses the Patroni REST API (`GET /master`) to pin writes to the current primary.
+### Recent Writes table
 
----
-
-## Step 4 — Test read scaling (round-robin across replicas)
-
-```bash
-./scripts/test-reads.sh
-```
-
-This fires 6 queries to `localhost:5001` (the HAProxy read endpoint). You'll see alternating node IPs — each query lands on a different replica.
-
-> **Why separate read/write ports?**  
-> This is the standard pattern for read scaling: application writes always go to `:5000`, reporting/analytics queries go to `:5001` and are spread across replicas without touching the primary.
+Last 10 rows of `ha_test` — auto-refreshes every 4s. During continuous writes you can watch IDs increment and node IPs change after a failover.
 
 ---
 
-## Step 5 — Test automatic failover
+## Scenario guide
 
-This is the core HA demo. The script kills the current primary and waits for Patroni to elect a new one.
+### Scenario 1 — Write always goes to primary
 
-```bash
-./scripts/test-failover.sh
-```
+1. Click **Write Test**
+2. All rows show the same IP — the current primary
+3. Trigger a failover, then write again — same pattern, different IP
 
-What happens internally:
+### Scenario 2 — Read scaling
 
-1. Patroni on the surviving nodes notices the primary is gone (TTL expires, ~30s).
-2. etcd arbitrates: the node with the most up-to-date WAL wins the leader lock.
-3. Winner promotes itself (`pg_promote()`).
-4. Other replicas repoint their streaming replication to the new primary.
-5. HAProxy's health checks (`GET /master`) detect the change on the next poll — new primary gets green, old one goes grey.
+1. Make sure all 3 nodes are up (check node cards)
+2. Click **Read Scaling**
+3. 6 queries alternate across the 2 replicas
 
-After the script completes, restart the killed node to rejoin as a replica:
+> If all 6 go to the same IP, one replica isn't healthy yet. Wait 10s and retry.
 
-```bash
-docker compose start patroni1   # (or whichever was killed)
-```
+### Scenario 3 — Automatic failover (the main demo)
 
-Patroni will automatically clone the new primary using `pg_basebackup` and start streaming.
+1. Click **▶ Continuous Writes** to start the 1/sec write loop
+2. Click **⚡ Trigger Failover** — confirm the dialog
+3. Watch in the log:
+   - Writes fail for ~3–5 seconds (HAProxy detects the dead primary in ≤2s, new primary rises in 1s)
+   - `✦ RECOVERED after Xs gap` appears when the new primary starts serving writes
+4. Node cards flip: the killed node goes red, a different node gets ★ Primary
+5. After the 60s cooldown, click **↺ Restart All Stopped Nodes** to rejoin the old primary as a replica
 
----
+### Scenario 4 — Node rejoin
 
-## Step 6 — Observe with HAProxy stats
-
-Open `http://localhost:7000` while running the failover script. You'll see:
-
-- `backend primary`: exactly **one** server goes green — the current leader.
-- `backend replicas`: the killed node goes red; surviving replicas stay green.
-- After restart: the rejoined node goes green in the replicas backend.
+After a failover the stopped node shows `↺ Restart`. Click it — Patroni runs `pg_basebackup` from the new primary, the node rejoins as a replica, and the node card turns back to blue within ~30s.
 
 ---
 
-## Tear down
+## Recovery — if the cluster shows "Cluster down"
+
+This happens when multiple failovers were triggered back-to-back, leaving 2+ nodes stopped.
 
 ```bash
-docker compose down -v   # -v removes volumes (wipes all data)
+# Start any stopped containers
+docker compose up -d
+
+# Or full clean restart (loses in-memory state, not volume data)
+docker compose restart
 ```
+
+After ~30s the dashboard will show a healthy primary again.
 
 ---
 
-## Key concepts explained
+## Ports
+
+| Port | What |
+|------|------|
+| `3000` | **Web dashboard** — start here |
+| `5000` | HAProxy write endpoint → primary |
+| `5001` | HAProxy read endpoint → replicas |
+| `5432 / 5433 / 5434` | Direct PostgreSQL access to patroni1/2/3 |
+| `8008 / 8009 / 8010` | Patroni REST API (`/master`, `/replica`, `/patroni`) |
+| `7000` | HAProxy stats UI |
+
+---
+
+## Key concepts
 
 ### Why etcd?
+Patroni needs a strongly consistent "brain" to prevent split-brain. etcd holds a TTL-based leader lease. If the primary dies without releasing it, the lease expires and a replica safely takes over. Without etcd, two nodes could both think they are primary and accept conflicting writes.
 
-Patroni needs a distributed "brain" to answer: *"who is the current leader?"* without a split-brain. etcd provides a strongly consistent key-value store with a TTL-based lease. If the primary stops renewing its lease, the lease expires and a replica can safely take over.
+### Why HAProxy in front?
+Applications connect to a single address. HAProxy polls `GET /master` on Patroni's REST API every 1 second. As soon as a new primary responds with `200`, HAProxy re-routes — no DNS change, no application reconnect required.
 
-### Why HAProxy?
-
-PostgreSQL itself doesn't know your application's address. HAProxy polls Patroni's REST API every 3s. When a node becomes primary it returns `200` on `GET /master`; replicas return `200` on `GET /replica`. HAProxy automatically re-routes traffic with no application changes required.
+### HAProxy health check settings
+```
+inter 1s   — check every 1 second
+fall 2     — 2 failures to mark a server DOWN  (~2s to detect dead primary)
+rise 1     — 1 success to mark a server UP     (~1s to accept new primary)
+```
+Total failover window visible to the application: **~3–5 seconds**.
 
 ### What is `pg_rewind`?
+When a failed primary restarts, its WAL has diverged from the new timeline. `pg_rewind` rewinds it efficiently to match the new primary without a full `pg_basebackup`. Enabled in `patroni.yml` via `use_pg_rewind: true`.
 
-When a failed primary comes back up, its WAL timeline has diverged. `pg_rewind` efficiently rewinds it to the new timeline without a full `pg_basebackup`. Enabled in `patroni.yml` via `use_pg_rewind: true`.
+### pg Pool behaviour during failover
+The Node.js UI uses a `pg.Pool` connected through HAProxy. When the primary dies, HAProxy closes those TCP connections (`on-marked-down shutdown-sessions`). The pool recovers automatically once HAProxy routes to the new primary — this is the gap visible in the continuous write log.
 
 ---
 
@@ -185,16 +182,26 @@ When a failed primary comes back up, its WAL timeline has diverged. `pg_rewind` 
 
 ```
 .
-├── docker-compose.yml        # Orchestrates all services
+├── docker-compose.yml
 ├── patroni/
-│   ├── Dockerfile            # postgres:15 + patroni[etcd3]
-│   ├── patroni.yml           # Patroni config template (env vars substituted at runtime)
-│   └── entrypoint.sh         # Fixes /data/patroni permissions, starts patroni as postgres user
+│   ├── Dockerfile          # postgres:15-bullseye + patroni[etcd3]
+│   ├── patroni.yml         # Patroni config (env vars injected per node by compose)
+│   └── entrypoint.sh       # Fixes /data/patroni permissions, runs as postgres user
 ├── haproxy/
-│   └── haproxy.cfg           # Write backend (:5000), read backend (:5001), stats (:7000)
-└── scripts/
-    ├── cluster-status.sh     # Show role of each node
-    ├── test-write.sh         # Insert via write endpoint
-    ├── test-reads.sh         # Read from read endpoint (shows round-robin)
-    └── test-failover.sh      # Kill primary, watch election, verify writes resume
+│   └── haproxy.cfg         # Write :5000, read :5001, stats :7000; 1s health checks
+├── ui/
+│   ├── Dockerfile          # node:20-alpine
+│   ├── package.json
+│   ├── server.js           # Express API + Docker socket proxy + SSE stream
+│   └── public/
+│       └── index.html      # Single-page dashboard
+└── scripts/                # Optional CLI scripts (demo.sh, watch-cluster.sh, etc.)
+```
+
+---
+
+## Tear down
+
+```bash
+docker compose down -v   # -v wipes all PostgreSQL data volumes
 ```
