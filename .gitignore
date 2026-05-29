@@ -1,0 +1,20 @@
+# Docker
+docker-compose.override.yml
+
+# PostgreSQL data
+/data/
+
+# Environment files
+.env
+.env.*
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Editor
+.vscode/
+.idea/
+*.swp
+*.swo 
+CLAUDE.md

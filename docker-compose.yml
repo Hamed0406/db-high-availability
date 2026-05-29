@@ -1,0 +1,100 @@
+networks:
+  db-ha:
+    driver: bridge
+
+volumes:
+  etcd_data:
+  patroni1_data:
+  patroni2_data:
+  patroni3_data:
+
+x-patroni-common: &patroni-common
+  build: ./patroni
+  environment: &patroni-env
+    PATRONI_ETCD3_HOSTS: etcd:2379
+    PATRONI_SUPERUSER_USERNAME: postgres
+    PATRONI_SUPERUSER_PASSWORD: postgres
+    PATRONI_REPLICATION_USERNAME: replicator
+    PATRONI_REPLICATION_PASSWORD: replicator
+  networks:
+    - db-ha
+  depends_on:
+    - etcd
+
+services:
+
+  # ─── Distributed configuration store ────────────────────────────────────────
+  etcd:
+    image: quay.io/coreos/etcd:v3.5.9
+    environment:
+      ETCD_NAME: etcd
+      ETCD_DATA_DIR: /etcd-data
+      ETCD_LISTEN_CLIENT_URLS: http://0.0.0.0:2379
+      ETCD_ADVERTISE_CLIENT_URLS: http://etcd:2379
+      ETCD_LISTEN_PEER_URLS: http://0.0.0.0:2380
+      ETCD_INITIAL_ADVERTISE_PEER_URLS: http://etcd:2380
+      ETCD_INITIAL_CLUSTER: etcd=http://etcd:2380
+      ETCD_INITIAL_CLUSTER_STATE: new
+      ETCD_INITIAL_CLUSTER_TOKEN: db-ha-token
+    volumes:
+      - etcd_data:/etcd-data
+    networks:
+      - db-ha
+    ports:
+      - "2379:2379"
+
+  # ─── PostgreSQL + Patroni nodes ──────────────────────────────────────────────
+  patroni1:
+    <<: *patroni-common
+    environment:
+      <<: *patroni-env
+      PATRONI_NAME: patroni1
+      PATRONI_POSTGRESQL_CONNECT_ADDRESS: patroni1:5432
+      PATRONI_RESTAPI_CONNECT_ADDRESS: patroni1:8008
+    volumes:
+      - patroni1_data:/data/patroni
+    ports:
+      - "5432:5432"   # direct access (for debugging)
+      - "8008:8008"   # Patroni REST API
+
+  patroni2:
+    <<: *patroni-common
+    environment:
+      <<: *patroni-env
+      PATRONI_NAME: patroni2
+      PATRONI_POSTGRESQL_CONNECT_ADDRESS: patroni2:5432
+      PATRONI_RESTAPI_CONNECT_ADDRESS: patroni2:8008
+    volumes:
+      - patroni2_data:/data/patroni
+    ports:
+      - "5433:5432"
+      - "8009:8008"
+
+  patroni3:
+    <<: *patroni-common
+    environment:
+      <<: *patroni-env
+      PATRONI_NAME: patroni3
+      PATRONI_POSTGRESQL_CONNECT_ADDRESS: patroni3:5432
+      PATRONI_RESTAPI_CONNECT_ADDRESS: patroni3:8008
+    volumes:
+      - patroni3_data:/data/patroni
+    ports:
+      - "5434:5432"
+      - "8010:8008"
+
+  # ─── Load balancer ───────────────────────────────────────────────────────────
+  haproxy:
+    image: haproxy:2.8
+    volumes:
+      - ./haproxy/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+    networks:
+      - db-ha
+    ports:
+      - "5000:5000"   # write → primary
+      - "5001:5001"   # read  → replicas (round-robin)
+      - "7000:7000"   # HAProxy stats UI
+    depends_on:
+      - patroni1
+      - patroni2
+      - patroni3
